@@ -1,5 +1,7 @@
 -- All keys belong to one logical Redis shard. No operation removes work before
 -- retaining either its durable record or a recoverable owned reservation.
+-- Redis 4 requires effects replication for writes after TIME.
+redis.replicate_commands()
 local op = ARGV[1]
 local p = cjson.decode(ARGV[2])
 -- Lua errors do not roll back prior writes. Validate namespace key types before
