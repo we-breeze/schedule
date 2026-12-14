@@ -1,6 +1,6 @@
 [package]
 name = "brz-schedule"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 rust-version = "1.88"
 description = "Provider-independent durable job execution and periodic scheduling"
