@@ -1,7 +1,5 @@
 -- All keys belong to one logical Redis shard. No operation removes work before
 -- retaining either its durable record or a recoverable owned reservation.
--- Redis 4 requires effects replication for writes after TIME.
-redis.replicate_commands()
 local op = ARGV[1]
 local p = cjson.decode(ARGV[2])
 -- Lua errors do not roll back prior writes. Validate namespace key types before
@@ -13,8 +11,16 @@ for i, key in ipairs(KEYS) do
         return cjson.encode({error='invalid namespace key type at index ' .. i})
     end
 end
-local clock = redis.call('TIME')
-local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+local function server_time()
+    local clock = redis.call('TIME')
+    return tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+end
+local sampled = tonumber(ARGV[3])
+local now = sampled
+if not sampled and (op == 'claim' or op == 'renew' or op == 'finish' or op == 'due') then
+    if op ~= 'due' then redis.replicate_commands() end
+    now = server_time()
+end
 local function present(v) return v ~= nil and v ~= cjson.null end
 local function read(id)
     local raw = redis.call('HGET', KEYS[1], id)
@@ -72,8 +78,21 @@ local function insert(job)
     if present(job.overlap_key) then redis.call('HSET', KEYS[5], job.overlap_key, job.id) end
     return 'inserted'
 end
+-- On legacy servers TIME was sampled before EVAL. Enforce the absolute
+-- deadline on the writer even if the request waited in a network queue.
+local function lease_key(id) return KEYS[3] .. ':' .. id end
+local function set_lease(r)
+    local deadline = now + p.lease_ms
+    if sampled then
+        local key = lease_key(r.job.id)
+        redis.call('SET', key, r.owner_token)
+        redis.call('PEXPIREAT', key, deadline)
+    end
+    r.lease_until_ms = deadline
+end
 local function owns(r)
     return r and r.status == 'Running' and r.owner_token == p.token and r.lease_until_ms > now
+        and (not sampled or redis.call('GET', lease_key(p.id)) == p.token)
 end
 if op == 'get' then
     return redis.call('HGET', KEYS[1], p.id) or 'null'
@@ -111,19 +130,35 @@ elseif op == 'claim' then
     for _, kind in ipairs(p.kinds) do allowed[kind] = true end
     local ids = redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', now, 'LIMIT', 0, p.capacity)
     local claims = {}
+    local earliest = now + p.lease_ms
     for _, id in ipairs(ids) do
         if #claims >= p.limit then break end
         local r = read(id)
         if r and r.status == 'Queued' and allowed[r.job.kind] then
             r.status = 'Running'
             r.owner_token = p.owner .. ':' .. p.nonce .. ':' .. id
-            r.lease_until_ms = now + p.lease_ms
+            set_lease(r)
             r.deliveries = r.deliveries + 1
             save(r)
             redis.call('ZREM', KEYS[2], id)
             redis.call('ZREM', KEYS[9], id)
             redis.call('ZADD', KEYS[3], r.lease_until_ms, id)
+            if sampled and present(r.job.expires_at_ms) then earliest = math.min(earliest, r.job.expires_at_ms) end
             table.insert(claims, {record=r, owner_token=r.owner_token})
+        end
+    end
+    -- Legacy servers replay scripts verbatim. A final TIME may filter the
+    -- reply, but must never decide which mutations are persisted.
+    if sampled and #claims > 0 then
+        local at = server_time()
+        if now + p.lease_ms <= at then return '[]' end
+        if earliest <= at then
+            local valid = {}
+            for _, claim in ipairs(claims) do
+                local expiry = claim.record.job.expires_at_ms
+                if not present(expiry) or expiry > at then table.insert(valid, claim) end
+            end
+            claims = valid
         end
     end
     if #claims == 0 then return '[]' end
@@ -131,9 +166,10 @@ elseif op == 'claim' then
 elseif op == 'renew' then
     local r = read(p.id)
     if not owns(r) then return 'false' end
-    r.lease_until_ms = now + p.lease_ms
+    set_lease(r)
     save(r)
     redis.call('ZADD', KEYS[3], r.lease_until_ms, p.id)
+    if sampled and r.lease_until_ms <= server_time() then return 'false' end
     return 'true'
 elseif op == 'finish' then
     local r = read(p.id)
@@ -152,6 +188,7 @@ elseif op == 'finish' then
             r.status = 'Queued'; r.job.run_at_ms = c.Failure.retry_at_ms
         else r.status = 'Failed' end
     else return cjson.encode({error='invalid completion'}) end
+    if sampled then redis.call('DEL', lease_key(p.id)) end
     r.owner_token = cjson.null
     r.lease_until_ms = cjson.null
     redis.call('ZREM', KEYS[3], p.id)
