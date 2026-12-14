@@ -16,6 +16,22 @@ struct Input {
 }
 
 #[tokio::test]
+async fn process_context_observes_live_and_existing_shutdown() {
+    let (stop, receiver) = tokio::sync::watch::channel(false);
+    let context = JobContext::for_process("process.worker", receiver.clone());
+    assert_eq!(context.job_id, "process.worker");
+    assert_eq!((context.deliveries, context.failures), (1, 0));
+    assert!(!context.cancellation.is_cancelled());
+    stop.send(true).unwrap();
+    assert!(context.cancellation.is_cancelled());
+    let late = JobContext::for_process(String::from("late"), receiver);
+    assert!(late.cancellation.is_cancelled());
+    tokio::time::timeout(Duration::from_secs(1), late.cancellation.cancelled())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn deadline_is_rechecked_before_handler_dispatch() {
     // Simulate time advancing between provider claim and worker dispatch.
     let provider = Arc::new(MemoryProvider::with_clock(4, Arc::new(|| 0)).unwrap());

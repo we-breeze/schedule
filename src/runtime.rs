@@ -31,6 +31,21 @@ pub struct JobContext {
     pub cancellation: Cancellation,
 }
 
+impl JobContext {
+    /// Run shared handler code in a process-owned loop without a queue claim.
+    ///
+    /// Each invocation starts with one delivery and no failures. The caller
+    /// owns scheduling and retries and signals shutdown through `stop`.
+    pub fn for_process(name: impl Into<String>, stop: watch::Receiver<bool>) -> Self {
+        Self {
+            job_id: name.into(),
+            failures: 0,
+            deliveries: 1,
+            cancellation: Cancellation(stop),
+        }
+    }
+}
+
 /// Runtime-only handler configuration; no persistence or driver types leak out.
 #[derive(Clone, Debug)]
 pub struct HandlerOptions {
