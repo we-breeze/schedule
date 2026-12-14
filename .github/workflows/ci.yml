@@ -18,6 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     services:
+      redis4:
+        image: redis:4-alpine
+        ports: ['6380:6379']
+        options: --health-cmd="redis-cli ping" --health-interval 2s --health-timeout 2s --health-retries 20
       redis:
         image: redis:7
         ports: ['6379:6379']
@@ -35,4 +39,7 @@ jobs:
       - run: cargo test -p brz-schedule-redis --locked --features integration-tests
         env:
           BRZ_SCHEDULE_TEST_REDIS: 127.0.0.1:6379:0
+      - run: cargo test -p brz-schedule-redis --locked --features integration-tests
+        env:
+          BRZ_SCHEDULE_TEST_REDIS: 127.0.0.1:6380:0
       - run: cargo test --workspace --locked --release --features test-support
