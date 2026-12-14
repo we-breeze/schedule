@@ -54,6 +54,7 @@ pub struct RedisProvider {
     redis: RedisService,
     config: RedisConfig,
     keys: Vec<String>,
+    effects_replication: bool,
 }
 
 impl RedisProvider {
@@ -93,7 +94,17 @@ impl RedisProvider {
         .iter()
         .map(|suffix| format!("{}:{suffix}", config.namespace))
         .collect();
+        // Compatible servers may report the same version but expose different Lua APIs.
+        let effects_replication = redis
+            .eval(
+                "return redis.replicate_commands and redis.replicate_commands() and 1 or 0",
+                &[config.namespace.as_str()],
+                &[] as &[&str],
+            )
+            .await
+            .map_err(provider_error)?;
         Ok(Self {
+            effects_replication,
             redis,
             config,
             keys,
@@ -101,14 +112,31 @@ impl RedisProvider {
     }
 
     async fn operation(&self, operation: &str, payload: Value) -> Result<Value> {
-        let keys = self.keys.iter().map(String::as_str).collect::<Vec<_>>();
         let payload = serde_json::to_string(&payload)?;
+        // Older Redis implementations reject writes after TIME inside Lua.
+        // Sample on the same writer only for mutations that depend on time.
+        let now = if !self.effects_replication && matches!(operation, "claim" | "renew" | "finish")
+        {
+            let (seconds, micros): (i64, i64) = self
+                .redis
+                .command(brz_redis::cmd("TIME"))
+                .await
+                .map_err(provider_error)?;
+            (seconds * 1000 + micros / 1000).to_string()
+        } else {
+            String::new()
+        };
+        self.eval_state(operation, &payload, &now).await
+    }
+
+    async fn eval_state(&self, operation: &str, payload: &str, now: &str) -> Result<Value> {
+        let keys = self.keys.iter().map(String::as_str).collect::<Vec<_>>();
         let result: String = self
             .redis
             .eval(
                 include_str!("state.lua"),
                 keys.as_slice(),
-                &[operation, payload.as_str()],
+                &[operation, payload, now],
             )
             .await
             .map_err(provider_error)?;
@@ -128,6 +156,54 @@ fn provider_error(error: brz_redis::RedisError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "integration-tests")]
+    #[tokio::test]
+    async fn delayed_legacy_requests_cannot_use_an_expired_lease() -> Result<()> {
+        use brz_schedule::{Job, JobProvider};
+        use serde_json::json;
+
+        let provider = RedisProvider::connect(RedisConfig {
+            endpoint: std::env::var("BRZ_SCHEDULE_TEST_REDIS").unwrap(),
+            namespace: format!("brz:schedule:test:{}", uuid::Uuid::new_v4()),
+            ..Default::default()
+        })
+        .await?;
+        let mut job = Job::new("late", "kind", ())?;
+        job.run_at_ms = 1;
+        provider.submit(job).await?;
+
+        // Replay a request sampled at 1 ms. Its absolute deadline has passed
+        // even though an owner checking only the sample would still be valid.
+        let claim = json!({"owner":"a","nonce":"n","kinds":["kind"],"limit":1,
+            "lease_ms":1000,"capacity":1,"retention":1});
+        assert_eq!(
+            provider
+                .eval_state("claim", &claim.to_string(), "1")
+                .await?,
+            json!([])
+        );
+        let token = provider.get("late").await?.unwrap().owner_token.unwrap();
+        let finish = json!({"id":"late","token":token,"completion":"Cancelled","retention":1});
+        assert_eq!(
+            provider
+                .eval_state("finish", &finish.to_string(), "2")
+                .await?,
+            false
+        );
+        let renew = json!({"id":"late","token":token,"lease_ms":5000});
+        assert_eq!(
+            provider
+                .eval_state("renew", &renew.to_string(), "2")
+                .await?,
+            false
+        );
+        assert_eq!(
+            provider.claim("b", &["kind".into()], 1, 5000).await?.len(),
+            1
+        );
+        Ok(())
+    }
 
     #[test]
     fn debug_redacts_password() {

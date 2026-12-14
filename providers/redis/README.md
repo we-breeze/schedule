@@ -26,6 +26,11 @@ variables, service discovery rules or product resource names are embedded.
 
 All claims, lease renewal, completion, overlap checks, capacity checks and
 schedule cursor advancement use atomic Lua. Redis TIME provides lease authority.
+On servers without Lua effects replication, claim, renewal and completion
+read TIME from the same writer immediately before EVAL (one extra round trip).
+Each running job then has an expiring token key under `:inflight:<job-id>`.
+Its absolute expiry guards against delayed requests using a stale clock sample.
+Servers supporting effects replication use TIME directly inside the script.
 Unknown transport outcomes remain recoverable; clients may safely retry submit
 with the same ID. User JSON is stored as opaque text to preserve empty arrays,
 objects, strings and nested data across Lua cjson boundaries. No persistent
